@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Curse of the Pyramid</title>
+  <style>
+    html,body{height:100%;margin:0;background:#0c0c0f;color:#e7e7ea;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial}
+    .wrap{display:flex;flex-direction:column;align-items:center;gap:10px;padding:12px}
+    canvas{background:#111; border:1px solid #2a2a33; border-radius:10px; image-rendering:pixelated}
+    .hud{width:min(920px,96vw);display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+    .pill{background:#171720;border:1px solid #2a2a33;border-radius:999px;padding:6px 10px;font-size:14px}
+    .btn{cursor:pointer}
+    .small{opacity:.85;font-size:13px}
+    .keys{opacity:.8}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hud">
+    <div class="pill"><b>Curse of the Pyramid</b> <span class="small">— escape the mummy</span></div>
+    <div class="pill">Stage: <b id="stage">1</b> · Time: <b id="time">0.0</b>s · Best: <b id="best">—</b></div>
+    <div class="pill keys">WASD / Arrows · <b>R</b> restart · <b>P</b> pause</div>
+    <div class="pill btn" id="toggleTorch">Torch: <b id="torchMode">ON</b></div>
+  </div>
+  <canvas id="c" width="920" height="540"></canvas>
+  <div class="small">Tip: the mummy gets faster and smarter each stage. Find the <b>gold exit</b>.</div>
+</div>
+
+<script>
+(() => {
+  // --- Canvas / UI
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+  const stageEl = document.getElementById("stage");
+  const timeEl  = document.getElementById("time");
+  const bestEl  = document.getElementById("best");
+  const torchBtn = document.getElementById("toggleTorch");
+  const torchModeEl = document.getElementById("torchMode");
+
+  // --- Settings
+  const TILE = 20;
+  const W = Math.floor(canvas.width / TILE);
+  const H = Math.floor(canvas.height / TILE);
+
+  const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+  const rnd = (a,b)=>Math.floor(a + Math.random()*(b-a+1));
+  const key = (x,y)=>`${x},${y}`;
+
+  // Persistent best per stage (rough)
+  const BEST_KEY = "mummy_pyramid_best";
+  let best = JSON.parse(localStorage.getItem(BEST_KEY) || "{}");
+
+  // --- Input
+  const keys = new Set();
+  window.addEventListener("keydown", (e) => {
+    if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(e.key)) e.preventDefault();
+    keys.add(e.key.toLowerCase());
+    if (e.key.toLowerCase() === "r") restartLevel();
+    if (e.key.toLowerCase() === "p") paused = !paused;
+  });
+  window.addEventListener("keyup", (e)=>keys.delete(e.key.toLowerCase()));
+
+  // --- Game state
+  let stage = 1;
+  let grid, walls;           // grid cells and wall set for fast lookup
+  let player, mummy, exitCell;
+  let paused = false;
+  let torchOn = true;
+  let startTime = 0;
+  let elapsed = 0;
+
+  torchBtn.addEventListener("click", () => {
+    torchOn = !torchOn;
+    torchModeEl.textContent = torchOn ? "ON" : "OFF";
+  });
+
+  function restartLevel(keepStage=true){
+    if (!keepStage) stage = 1;
+    genLevel(stage);
+  }
+
+  // --- Maze generation (perfect maze using randomized DFS)
+  function genMaze(cw, ch){
+    // Work on odd dimensions for walls between cells
+    // We'll create a "cell maze" then expand into tile grid
+    const cellsW = Math.floor((cw-1)/2);
+    const cellsH = Math.floor((ch-1)/2);
+
+    const visited = new Set();
+    const carve = []; // edges between cells
+    const stack = [];
+    const start = {x:0,y:0};
+    stack.push(start);
+    visited.add(key(0,0));
+
+    const dirs = [
+      {dx:1,dy:0},{dx:-1,dy:0},{dx:0,dy:1},{dx:0,dy:-1}
+    ];
+
+    while(stack.length){
+      const cur = stack[stack.length-1];
+      const neighbors = [];
+      for (const d of dirs){
+        const nx = cur.x + d.dx, ny = cur.y + d.dy;
+        if (nx>=0 && ny>=0 && nx<cellsW && ny<cellsH && !visited.has(key(nx,ny))){
+          neighbors.push({nx,ny,dx:d.dx,dy:d.dy});
+        }
+      }
+      if (!neighbors.length){ stack.pop(); continue; }
+      const pick = neighbors[rnd(0, neighbors.length-1)];
+      visited.add(key(pick.nx,pick.ny));
+      carve.push({x1:cur.x,y1:cur.y,x2:pick.nx,y2:pick.ny});
+      stack.push({x:pick.nx,y:pick.ny});
+    }
+
+    // Build tile grid: walls everywhere initially
+    const g = Array.from({length: ch}, ()=>Array.from({length: cw}, ()=>1)); // 1 wall, 0 floor
+    // Make cells floor
+    for (let y=0;y<cellsH;y++){
+      for (let x=0;x<cellsW;x++){
+        g[y*2+1][x*2+1] = 0;
+      }
+    }
+    // Carve corridors between cells
+    for (const e of carve){
+      const ax = e.x1*2+1, ay = e.y1*2+1;
+      const bx = e.x2*2+1, by = e.y2*2+1;
+      g[(ay+by)/2][(ax+bx)/2] = 0;
+    }
+
+    return g;
+  }
+
+  // Add extra loops to reduce dead-ends (more frantic)
+  function punchHoles(g, punches){
+    const ch = g.length, cw = g[0].length;
+    for (let i=0;i<punches;i++){
+      const x = rnd(1, cw-2);
+      const y = rnd(1, ch-2);
+      if (g[y][x] === 1){
+        // Only open if it connects two floors
+        const floors = [
+          g[y-1][x], g[y+1][x], g[y][x-1], g[y][x+1]
+        ].filter(v=>v===0).length;
+        if (floors >= 2) g[y][x] = 0;
+      }
+    }
+  }
+
+  function buildWallSet(g){
+    const s = new Set();
+    for (let y=0;y<g.length;y++){
+      for (let x=0;x<g[0].length;x++){
+        if (g[y][x]===1) s.add(key(x,y));
+      }
+    }
+    return s;
+  }
+
+  function randomFloorCell(g, avoid=new Set()){
+    while(true){
+      const x = rnd(1, g[0].length-2);
+      const y = rnd(1, g.length-2);
+      if (g[y][x]===0 && !avoid.has(key(x,y))) return {x,y};
+    }
+  }
+
+  function manhattan(a,b){ return Math.abs(a.x-b.x)+Math.abs(a.y-b.y); }
+
+  // --- Pathfinding (BFS on grid) for mummy "smarts"
+  function bfsNextStep(from, to){
+    // returns next cell (adjacent) on shortest path from -> to, or null
+    const q = [from];
+    const prev = new Map();
+    prev.set(key(from.x,from.y), null);
+
+    const dirs = [{dx:1,dy:0},{dx:-1,dy:0},{dx:0,dy:1},{dx:0,dy:-1}];
+    while(q.length){
+      const cur = q.shift();
+      if (cur.x===to.x && cur.y===to.y) break;
+      for (const d of dirs){
+        const nx = cur.x+d.dx, ny=cur.y+d.dy;
+        const k = key(nx,ny);
+        if (nx<0||ny<0||nx>=W||ny>=H) continue;
+        if (grid[ny][nx]===1) continue;
+        if (prev.has(k)) continue;
+        prev.set(k, key(cur.x,cur.y));
+        q.push({x:nx,y:ny});
+      }
+    }
+    const targetK = key(to.x,to.y);
+    if (!prev.has(targetK)) return null;
+
+    // Walk back from target until we reach immediate neighbor of "from"
+    let curK = targetK;
+    let parentK = prev.get(curK);
+    while(parentK && parentK !== key(from.x,from.y)){
+      curK = parentK;
+      parentK = prev.get(curK);
+    }
+    const [sx,sy] = curK.split(",").map(Number);
+    return {x:sx,y:sy};
+  }
+
+  // --- Entities
+  function makeEntity(cellX, cellY, speed){
+    return {
+      x: (cellX+0.5)*TILE,
+      y: (cellY+0.5)*TILE,
+      r: TILE*0.35,
+      speed,
+      cell(){ return {x:Math.floor(this.x/TILE), y:Math.floor(this.y/TILE)}; }
+    };
+  }
+
+  function collidesWall(nx, ny, r){
+    // circle vs grid walls (simple: sample around)
+    const minX = Math.floor((nx - r)/TILE);
+    const maxX = Math.floor((nx + r)/TILE);
+    const minY = Math.floor((ny - r)/TILE);
+    const maxY = Math.floor((ny + r)/TILE);
+    for (let y=minY; y<=maxY; y++){
+      for (let x=minX; x<=maxX; x++){
+        if (x<0||y<0||x>=W||y>=H) return true;
+        if (grid[y][x]===1) return true;
+      }
+    }
+    return false;
+  }
+
+  function moveEntity(ent, vx, vy, dt){
+    const sp = ent.speed;
+    let nx = ent.x + vx*sp*dt;
+    let ny = ent.y + vy*sp*dt;
+
+    // try axis separately for nicer sliding
+    if (!collidesWall(nx, ent.y, ent.r)) ent.x = nx;
+    if (!collidesWall(ent.x, ny, ent.r)) ent.y = ny;
+  }
+
+  // --- Level generation / difficulty
+  function genLevel(s){
+    stage = s;
+    stageEl.textContent = stage;
+
+    // Maze density increases
+    const punches = Math.min(60, Math.floor(stage*10));
+    grid = genMaze(W, H);
+    punchHoles(grid, punches);
+
+    // Ensure borders walls
+    for (let x=0;x<W;x++){ grid[0][x]=1; grid[H-1][x]=1; }
+    for (let y=0;y<H;y++){ grid[y][0]=1; grid[y][W-1]=1; }
+
+    walls = buildWallSet(grid);
+
+    // Place player, exit, mummy far apart
+    const avoid = new Set();
+    const pCell = randomFloorCell(grid);
+    avoid.add(key(pCell.x,pCell.y));
+
+    exitCell = randomFloorCell(grid, avoid);
+    avoid.add(key(exitCell.x,exitCell.y));
+
+    // try to place mummy far from player
+    let mCell = randomFloorCell(grid, avoid);
+    let tries=0;
+    while(manhattan(mCell,pCell) < Math.min(18, 10+stage*2) && tries++<200){
+      mCell = randomFloorCell(grid, avoid);
+    }
+
+    // Speeds scale
+    const playerSpeed = 145 + Math.min(60, stage*6);     // px/s
+    const mummySpeed  = 95  + Math.min(110, stage*10);   // px/s (ramps harder)
+
+    player = makeEntity(pCell.x, pCell.y, playerSpeed);
+    mummy  = makeEntity(mCell.x, mCell.y, mummySpeed);
+
+    // Timers
+    startTime = performance.now();
+    elapsed = 0;
+
+    // Update best UI
+    bestEl.textContent = best[stage] ? `${best[stage].toFixed(1)}s` : "—";
+  }
+
+  function recordBest(time){
+    if (!best[stage] || time < best[stage]){
+      best[stage] = time;
+      localStorage.setItem(BEST_KEY, JSON.stringify(best));
+      bestEl.textContent = `${best[stage].toFixed(1)}s`;
+    }
+  }
+
+  // --- Rendering
+  function draw(){
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    // Background gradient
+    const g = ctx.createLinearGradient(0,0,0,canvas.height);
+    g.addColorStop(0, "#0f0f14");
+    g.addColorStop(1, "#0a0a0d");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+
+    // Maze
+    for (let y=0;y<H;y++){
+      for (let x=0;x<W;x++){
+        if (grid[y][x]===1){
+          // sandstone-ish blocks
+          ctx.fillStyle = "#2b2520";
+          ctx.fillRect(x*TILE, y*TILE, TILE, TILE);
+          ctx.fillStyle = "rgba(255,200,120,0.03)";
+          ctx.fillRect(x*TILE+1, y*TILE+1, TILE-2, TILE-2);
+        }
+      }
+    }
+
+    // Exit (gold tile)
+    ctx.fillStyle = "#d7b23b";
+    ctx.fillRect(exitCell.x*TILE+3, exitCell.y*TILE+3, TILE-6, TILE-6);
+    ctx.fillStyle = "rgba(255,255,255,0.25)";
+    ctx.fillRect(exitCell.x*TILE+6, exitCell.y*TILE+6, TILE-12, TILE-12);
+
+    // Entities
+    // Player
+    ctx.beginPath();
+    ctx.fillStyle = "#67d3ff";
+    ctx.arc(player.x, player.y, player.r, 0, Math.PI*2);
+    ctx.fill();
+
+    // Mummy
+    ctx.beginPath();
+    ctx.fillStyle = "#d8d2c8";
+    ctx.arc(mummy.x, mummy.y, mummy.r, 0, Math.PI*2);
+    ctx.fill();
+    // Eyes
+    ctx.fillStyle = "#ff3b3b";
+    ctx.beginPath(); ctx.arc(mummy.x-6, mummy.y-3, 2.2, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(mummy.x+6, mummy.y-3, 2.2, 0, Math.PI*2); ctx.fill();
+
+    // Torch / darkness overlay (gets a bit tighter with stage)
+    if (torchOn){
+      const radius = clamp(160 - stage*6, 70, 160);
+      ctx.save();
+      ctx.fillStyle = "rgba(0,0,0,0.78)";
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+
+      ctx.globalCompositeOperation = "destination-out";
+      const rg = ctx.createRadialGradient(player.x, player.y, 10, player.x, player.y, radius);
+      rg.addColorStop(0, "rgba(0,0,0,1)");
+      rg.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = rg;
+      ctx.beginPath();
+      ctx.arc(player.x, player.y, radius, 0, Math.PI*2);
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    // Proximity warning
+    const d = Math.hypot(player.x-mummy.x, player.y-mummy.y);
+    const danger = clamp(1 - d/220, 0, 1);
+    if (danger > 0){
+      ctx.fillStyle = `rgba(255,0,0,${danger*0.18})`;
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+    }
+
+    // Pause overlay
+    if (paused){
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.fillStyle = "#fff";
+      ctx.font = "700 34px system-ui";
+      ctx.textAlign = "center";
+      ctx.fillText("PAUSED", canvas.width/2, canvas.height/2);
+      ctx.font = "14px system-ui";
+      ctx.fillText("Press P to resume", canvas.width/2, canvas.height/2+28);
+    }
+  }
+
+  // --- Win / lose checks
+  function checkWin(){
+    const pc = player.cell();
+    if (pc.x===exitCell.x && pc.y===exitCell.y){
+      recordBest(elapsed);
+      stage++;
+      genLevel(stage);
+    }
+  }
+
+  function checkLose(){
+    const d = Math.hypot(player.x-mummy.x, player.y-mummy.y);
+    if (d < player.r + mummy.r - 2){
+      // reset stage to 1? keep stage? For now: restart same stage
+      genLevel(stage);
+    }
+  }
+
+  // --- Update loop
+  let last = performance.now();
+
+  function update(now){
+    requestAnimationFrame(update);
+    const dt = Math.min(0.033, (now-last)/1000);
+    last = now;
+
+    if (!paused){
+      elapsed = (now - startTime)/1000;
+      timeEl.textContent = elapsed.toFixed(1);
+
+      // Player movement
+      let vx = 0, vy = 0;
+      if (keys.has("arrowleft") || keys.has("a")) vx -= 1;
+      if (keys.has("arrowright")|| keys.has("d")) vx += 1;
+      if (keys.has("arrowup")   || keys.has("w")) vy -= 1;
+      if (keys.has("arrowdown") || keys.has("s")) vy += 1;
+      const mag = Math.hypot(vx,vy) || 1;
+      vx /= mag; vy /= mag;
+      moveEntity(player, vx, vy, dt);
+
+      // Mummy AI:
+      // Stage 1-2: direct chase with wall sliding
+      // Stage 3+: pathfinding step-to-step (BFS) + slight prediction
+      const pc = player.cell();
+      const mc = mummy.cell();
+
+      let target = pc;
+      if (stage >= 4){
+        // small prediction: aim 1 cell ahead in player's facing direction
+        const fx = vx ? Math.sign(vx) : 0;
+        const fy = vy ? Math.sign(vy) : 0;
+        const tx = clamp(pc.x + fx, 1, W-2);
+        const ty = clamp(pc.y + fy, 1, H-2);
+        if (grid[ty][tx]===0) target = {x:tx,y:ty};
+      }
+
+      let mvx=0, mvy=0;
+      if (stage <= 2){
+        // direct vector
+        const dx = player.x - mummy.x;
+        const dy = player.y - mummy.y;
+        const m = Math.hypot(dx,dy) || 1;
+        mvx = dx/m; mvy = dy/m;
+      } else {
+        // BFS for next step
+        const next = bfsNextStep(mc, target) || bfsNextStep(mc, pc);
+        if (next){
+          const cx = (next.x+0.5)*TILE;
+          const cy = (next.y+0.5)*TILE;
+          const dx = cx - mummy.x;
+          const dy = cy - mummy.y;
+          const m = Math.hypot(dx,dy) || 1;
+          mvx = dx/m; mvy = dy/m;
+        } else {
+          // fallback direct
+          const dx = player.x - mummy.x;
+          const dy = player.y - mummy.y;
+          const m = Math.hypot(dx,dy) || 1;
+          mvx = dx/m; mvy = dy/m;
+        }
+      }
+
+      moveEntity(mummy, mvx, mvy, dt);
+
+      checkWin();
+      checkLose();
+    }
+
+    draw();
+  }
+
+  // Start game
+  genLevel(stage);
+  requestAnimationFrame(update);
+
+})();
+</script>
+</body>
+</html>
